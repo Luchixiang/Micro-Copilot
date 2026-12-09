@@ -265,45 +265,30 @@ class CPnetTwoScale(nn.Module):
                                       requires_grad=False)
         self.diam_labels = nn.Parameter(data=torch.ones(1) * diam_mean,
                                         requires_grad=False)
-        # self.attentionout = nn.Sequential(nn.Conv2d(nbaseup[0] * 2, 1, 1), nn.Sigmoid())
         self.attentionout = nn.Sequential(batchconv(nbaseup[0] * 2, 1, 1), nn.Sigmoid())
-        self.attentionout.apply(zero_init_weights) # zero init
+        self.attentionout.apply(zero_init_weights)  # zero init -> equal initial scale weighting
+
     @property
     def device(self):
-        """
-        Get the device of the model.
-
-        Returns:
-            torch.device: The device of the model.
-        """
+        """Get the device of the model."""
         return next(self.parameters()).device
 
     def forward(self, data):
-        """
-        Forward pass of the CPnetMultiScale model.
-
-        Args:
-            data (torch.Tensor): Input data.
-
-        Returns:
-            tuple: A tuple containing the output tensor, style tensor, and downsampled tensors.
-        """
-
+        """Forward pass of CPnetTwoScale combining full- and half-resolution streams."""
         img_scale0 = data
-        img_scale1 = F.interpolate(img_scale0, scale_factor=1 / 2, mode='bilinear')
+        img_scale1 = F.interpolate(img_scale0, scale_factor=0.5, mode='bilinear', align_corners=False)
         if self.mkldnn:
             img_scale0 = img_scale0.to_mkldnn()
             img_scale1 = img_scale1.to_mkldnn()
         T0, style0 = self.encode(img_scale0)[:2]
-        # print(T0[-1])
         T0_down, style1 = self.encode(img_scale1)[:2]
         T1, T1_feat = self.decode(T0, style0)
         T1_down, T1_down_feat = self.decode(T0_down, style1)
-        T1_down_feat_rescale = F.interpolate(T1_down_feat, scale_factor=2, mode='bilinear')
+        T1_down_feat_rescale = F.interpolate(T1_down_feat, size=T1_feat.shape[-2:], mode='bilinear', align_corners=False)
+        T1_down_up = F.interpolate(T1_down, size=T1.shape[-2:], mode='bilinear', align_corners=False)
         attention1 = self.attentionout(torch.cat([T1_down_feat_rescale, T1_feat], dim=1))
-        # np.save('./attention.npy', (attention1 * 255).cpu().numpy().astype(np.uint8))
-        feat = (1- attention1) * T1 + (attention1) * F.interpolate(T1_down, scale_factor=2, mode='bilinear')
-        return F.interpolate(T1_down, scale_factor=2, mode='bilinear'), style0, T0
+        feat = (1.0 - attention1) * T1 + attention1 * T1_down_up
+        return feat, style0, T0
 
 
     def encode(self, data):

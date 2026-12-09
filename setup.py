@@ -27,7 +27,7 @@ gui_deps = [
 ]
 
 microscope_deps = ['pycromanager']
-llm_deps = ['openai']
+llm_deps = ['openai', 'anthropic']
 
 distributed_deps = [
     'dask',

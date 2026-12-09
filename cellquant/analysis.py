@@ -12,6 +12,7 @@ from skimage.draw import disk
 from scipy.spatial import KDTree
 from cellquant.utils import *
 from cellquant.puncta_classifier.classifier import PunctaClassifier
+from cellquant.code_agent import SelfDebuggingCodeAgent, check_script_safety
 
 from scipy.spatial.distance import cdist
 from scipy.optimize import linear_sum_assignment
@@ -924,11 +925,29 @@ Rules:
         script_path = os.path.join(analysis_dir, f'custom_analysis_{analysis_id}.py')
         metadata_path = os.path.join(analysis_dir, f'custom_analysis_{analysis_id}.json')
         if not os.path.exists(script_path):
-            code = self.generate_python_analysis_script(instruction, channel, object_name)
+            agent = SelfDebuggingCodeAgent(
+                llm_caller=lambda p, s, image_paths=None: self.call_llm(p, system_content=s, image_paths=image_paths),
+                max_attempts=3,
+            )
+            result = agent.generate_verified_script(
+                instruction=instruction,
+                channel=channel,
+                object_name=object_name,
+                sample_image=img,
+                sample_cell_mask=masks,
+            )
+            code = result['code']
             self.validate_generated_python(code)
             with open(script_path, 'w', encoding='utf-8') as f:
                 f.write(code)
-            self.write_custom_analysis_metadata(metadata_path, instruction, channel, object_name, 'LLM Python script', script_path)
+            self.write_custom_analysis_metadata(
+                metadata_path, instruction, channel, object_name, 'LLM Python script', script_path,
+                verification_certificate={
+                    'verified': result['verified'],
+                    'attempts': result['attempts'],
+                    'history': result['history'],
+                },
+            )
 
         self.validate_generated_python_path(script_path)
         output_dir = os.path.join(os.path.dirname(file), 'llm_custom_analysis_outputs')
@@ -1046,25 +1065,11 @@ Requirements:
 """.strip()
         return self.extract_code_block(self.call_llm(prompt))
 
-    def call_llm(self, prompt, system_content='You write concise, safe, reusable microscopy image-analysis code.'):
-        from cellquant.llm_config import require_llm_config
+    def call_llm(self, prompt, system_content='You write concise, safe, reusable microscopy image-analysis code.', image_paths=None):
+        from cellquant.llm_config import create_llm_completion, require_llm_config
         config = require_llm_config()
-
         try:
-            from openai import AzureOpenAI
-        except Exception as e:
-            raise RuntimeError(f'openai package is required in the current environment: {e}')
-        try:
-            client = AzureOpenAI(api_key=config['api_key'], azure_endpoint=config['endpoint'],
-                                 api_version=config['api_version'])
-            completion = client.chat.completions.create(
-                model=config['model'],
-                messages=[
-                    {'role': 'system', 'content': system_content},
-                    {'role': 'user', 'content': prompt},
-                ],
-            )
-            return completion.choices[0].message.content
+            return create_llm_completion(prompt=prompt, system_content=system_content, config=config, image_paths=image_paths)
         except Exception as e:
             raise RuntimeError(self.format_llm_feedback(e, context='LLM API call'))
 
@@ -1095,19 +1100,12 @@ Requirements:
             self.validate_generated_python(f.read())
 
     def validate_generated_python(self, code):
-        forbidden = [
-            'subprocess', 'os.system', 'shutil.rmtree', 'socket', 'requests', 'urllib',
-            'eval(', 'exec(', '__import__', 'importlib', 'os.remove', '.unlink(', 'rmtree('
-        ]
+        errors = check_script_safety(code)
+        if errors:
+            raise ValueError(f"Script safety check failed: {'; '.join(errors)}")
 
-
-        for item in forbidden:
-            if item in code:
-                raise ValueError(f'Generated custom analysis script contains forbidden code: {item}')
-        if 'def analyze(' not in code:
-            raise ValueError('Generated custom analysis script must define analyze(image, cell_mask, output_dir, context).')
-
-    def write_custom_analysis_metadata(self, metadata_path, instruction, channel, object_name, mode, artifact_path):
+    def write_custom_analysis_metadata(self, metadata_path, instruction, channel, object_name, mode, artifact_path,
+                                       verification_certificate=None):
         metadata = {
             'instruction': instruction,
             'channel': channel + 1,
@@ -1116,6 +1114,8 @@ Requirements:
             'artifact_path': artifact_path,
             'created_at': time.strftime('%Y-%m-%d %H:%M:%S'),
         }
+        if verification_certificate is not None:
+            metadata['verification_certificate'] = verification_certificate
         with open(metadata_path, 'w', encoding='utf-8') as f:
             json.dump(metadata, f, indent=2)
 

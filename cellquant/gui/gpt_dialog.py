@@ -12,7 +12,8 @@ from qtpy.QtCore import QThread, Signal, QObject, Qt, QSize
 import pandas as pd
 import numpy as np
 import glob
-from cellquant.llm_config import load_llm_config, validate_llm_config, format_llm_exception
+from cellquant.llm_config import load_llm_config, validate_llm_config, format_llm_exception, create_llm_completion
+from cellquant.co_scientist import DistributionSummarizer, LiteratureSearchClient, CoScientistAgent
 
 
 # Try importing markdown for better rendering, fallback if not installed
@@ -87,6 +88,8 @@ class ExperimentDataAnalyzer:
         self.base_folder = Path(base_folder)
         self.description = ""
         self.experiment_data = {}
+        self.summarizer = DistributionSummarizer()
+        self.distribution_summary = {}
 
     def read_description(self) -> str:
         desc_path = self.base_folder / "description.txt"
@@ -176,6 +179,7 @@ class ExperimentDataAnalyzer:
         for subfolder in subfolders:
             condition_analysis = self.analyze_condition(subfolder)
             self.experiment_data[subfolder.name] = condition_analysis
+        self.distribution_summary = self.summarizer.summarize_folder(self.base_folder)
 
     def format_statistics_summary(self, stats, feature: str) -> str:
         return (f"{feature}: mean={stats['mean']:.3f} ± {stats['std']:.3f}, "
@@ -237,32 +241,33 @@ class GPTWorker(QObject):
         self.model = model
 
 
-    def run_analysis(self, prompt):
-        """Run GPT analysis in background thread"""
+    def run_analysis(self, prompt, user_metadata='', distribution_summary=None):
+        """Run two-stage literature-grounded Co-Scientist in background thread"""
         try:
-            validate_llm_config({
+            cfg = validate_llm_config({
                 'api_key': self.api_key,
                 'endpoint': self.endpoint,
                 'api_version': self.api_version,
                 'model': self.model,
             })
-            from openai import AzureOpenAI
-            self.progress.emit(10)
-            client = AzureOpenAI(
-                api_key=self.api_key,
-                azure_endpoint=self.endpoint,
-                api_version=self.api_version
-            )
-            self.progress.emit(30)
-            dialogs = [{"role": "user", "content": prompt}]
-            self.progress.emit(50)
-            completion = client.chat.completions.create(
-                model=self.model,
-                messages=dialogs
-            )
+            self.progress.emit(15)
 
-            self.progress.emit(90)
-            ans = completion.choices[0].message.content
+            def _caller(user_prompt: str, sys_prompt: str, image_paths=None) -> str:
+                return create_llm_completion(prompt=user_prompt, system_content=sys_prompt, config=cfg, image_paths=image_paths)
+
+            if distribution_summary:
+                agent = CoScientistAgent(llm_caller=_caller)
+                self.progress.emit(45)
+                result = agent.analyze_and_hypothesize(
+                    user_metadata=user_metadata or prompt,
+                    data_summary=distribution_summary,
+                    enable_literature=True,
+                )
+                self.progress.emit(95)
+                ans = result['final_response']
+            else:
+                self.progress.emit(50)
+                ans = _caller(prompt, 'You are Micro-Copilot Co-Scientist.')
             self.progress.emit(100)
             self.finished.emit(ans)
         except Exception as e:
@@ -662,7 +667,8 @@ class GPTDialogWindow(QMainWindow):
 
         # Use debug mode if you don't want to spend tokens, otherwise use run_analysis
         # self.thread.started.connect(lambda: self.worker.run_analysis(prompt))
-        self.thread.started.connect(lambda: self.worker.run_analysis(prompt))
+        dist_summary = getattr(self.analyzer, 'distribution_summary', None)
+        self.thread.started.connect(lambda: self.worker.run_analysis(prompt, user_metadata=user_text, distribution_summary=dist_summary))
 
         self.worker.finished.connect(self.on_analysis_complete)
         self.worker.error.connect(self.on_analysis_error)

@@ -18,10 +18,10 @@ The internal Python package retains the historical name `cellquant` for compatib
 
 | Component               | Current function                                                                                                                                           |
 | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Smart Imaging           | Uses cell-segmentation feedback and a reward-based navigation policy to identify fields of view and center cells during supported microscope acquisition.  |
-| Real-Time Analysis      | Segments cells, detects lysosomes or puncta, measures per-cell organelle properties, and calculates directional co-localization between selected channels. |
-| LLM-customized analysis | Converts a natural-language analysis request into a reusable Python script or FIJI/ImageJ macro for user-defined 2D measurements.                          |
-| Co-Scientist interface  | Reads quantitative experiment outputs and supports researcher-guided interpretation and hypothesis development.                                            |
+| Smart Imaging           | Combines multi-scale cell segmentation, persistent external spatial tracking, readout-intensity-agnostic phenotype feedback, and batch information-gain adaptive stopping during live microscope acquisition. |
+| Real-Time Analysis      | Segments cells via a dual-scale attention network, reconstructs solid and ring-like lysosomes via a two-stage ResNet-50 pipeline, and computes k-d tree multi-channel co-localization. |
+| VLM-calibrated synthesis | Translates natural-language requests into reusable Python scripts or FIJI/ImageJ macros with static AST safety checks and VLM visual verification on pilot test frames. |
+| Co-Scientist interface  | Integrates distribution profiles and representative cell overlays with two-stage PubMed/Europe PMC retrieval and experiment-conditioned Elo hypothesis ranking. |
 
 The bundled lysosome pipeline proposes candidates with Laplacian-of-Gaussian blob detection, removes false positives and merges ring-like detections with a trained classifier, and refines detected regions locally. Co-localization is calculated from the surface-to-surface distance between structures using a k-d tree search.
 
@@ -48,7 +48,7 @@ Install optional integrations only when needed:
 
 ```bash
 python -m pip install ".[microscope]"  # Micro-Manager and Pycro-Manager integration
-python -m pip install ".[llm]"         # Azure OpenAI analysis features
+python -m pip install ".[llm]"         # OpenAI, Azure OpenAI, and Anthropic Claude VLM/LLM features
 python -m pip install ".[image]"       # Additional ND2 and NRRD image readers
 ```
 
@@ -80,7 +80,7 @@ The primary offline workflow is simple: drag a microscopy image into the window,
 
 > - **4D images are not supported.** The current analysis workflow is intended for 2D images with up to four channels. Multichannel 3D stacks and time-lapse datasets are not processed volume-by-volume or slice-by-slice.
 > - **Language mode and the built-in lysosome workflow are separate modes.** Enabling **Use language** disables the fixed-selector, built-in lysosome workflow. Leave **Use language** unchecked for the bundled lysosome analysis.
-> - **LLM integration currently supports Azure OpenAI only.** Direct OpenAI API and Anthropic Claude API support are planned for future releases.
+> - **Multi-provider VLM/LLM support.** Both custom analysis synthesis and Co-Scientist reasoning support Azure OpenAI, OpenAI, and Anthropic Claude endpoints via `cellquant/llm_config.py`.
 
 ### Built-in lysosome workflow
 
@@ -97,35 +97,44 @@ Micro-copilot segments the cells, performs puncta analysis, restores the cell ma
 
 ![Segmentation and analysis settings](images/analysis_setting_gui.png)
 
-### LLM-customized analysis
+### VLM-calibrated custom analysis
 
-Language mode is intended for user-defined analysis that is not handled by the built-in lysosome workflow. It currently requires an Azure OpenAI deployment and the `llm` optional dependency.
+Language mode is intended for user-defined analysis that is not handled by the built-in lysosome workflow. It requires a configured VLM/LLM endpoint (Azure OpenAI, OpenAI, or Anthropic Claude) and the `llm` optional dependency.
 
-1. Enter the Azure OpenAI endpoint, API key, API version, and deployed model name in the **Analysis** panel, then click **Save**.
+1. Enter the provider endpoint, API key, optional API version, and model name in the **Analysis** panel, then click **Save**.
 2. Enter an instruction that identifies the target structure and channel, for example: `segment the nucleus in channel 1 and calculate its morphology`.
 3. Select **LLM Python script** or **LLM FIJI macro**.
 4. Enable **Use language**, then click **Run**.
 
-Python mode generates and validates a reusable analysis script before running it on the selected 2D channel. FIJI mode requires `FIJI_PATH` or `IMAGEJ_PATH` to point to a working Fiji/ImageJ executable. Generated scripts, metadata, masks, previews, and per-cell tables are saved with the experiment outputs.
+Python mode validates generated scripts via static AST safety checks, executes candidate scripts on pilot test frames, and uses a VLM critic to inspect side-by-side raw fluorescence and segmentation contour overlays (up to three calibration rounds) before caching the verified routine for direct streaming across incoming frames. FIJI mode requires `FIJI_PATH` or `IMAGEJ_PATH` to point to a working Fiji/ImageJ executable. Generated scripts, verification metadata, masks, previews, and per-cell tables are saved with the experiment outputs.
 
 Generated analysis code must be reviewed and validated for each biological context. Use this mode only with a trusted endpoint and trusted instructions. The current release does not display the custom segmentation mask as a GUI overlay; the result is saved to disk.
 
-#### Azure OpenAI configuration
+#### LLM / VLM configuration
 
-LLM settings can be entered in the GUI or supplied through environment variables:
+Settings can be entered in the GUI or supplied through environment variables (Azure OpenAI, OpenAI, or Anthropic Claude):
 
 ```bash
+# Option 1: OpenAI / OpenAI-compatible
+export OPENAI_API_KEY="..."
+export OPENAI_MODEL="gpt-5.6"
+
+# Option 2: Azure OpenAI
 export AZURE_OPENAI_API_KEY="..."
 export AZURE_OPENAI_ENDPOINT="https://..."
 export AZURE_OPENAI_API_VERSION="2024-10-21"
 export AZURE_OPENAI_MODEL="your-deployment-name"
+
+# Option 3: Anthropic Claude
+export ANTHROPIC_API_KEY="..."
+export CELLQUANT_LLM_PROVIDER="anthropic"
 ```
 
-Do not store credentials in the repository. GUI settings are written outside the source tree under `~/.cellquant/`. Direct OpenAI and Anthropic Claude credentials are not supported in this release.
+Do not store credentials in the repository. GUI settings are written outside the source tree under `~/.cellquant/` with restricted file permissions (`0600`).
 
 ## Smart Imaging and microscope control
 
-Smart Imaging uses Micro-Manager through Pycro-Manager to configure channels, exposure times, time-lapse acquisition, Z acquisition, output paths, and the target number of cells. Cell-segmentation feedback guides stage navigation and field selection during acquisition.
+Smart Imaging uses Micro-Manager through Pycro-Manager to configure channels, exposure times, time-lapse acquisition, Z acquisition, output paths, and target cell counts. During live acquisition, inspected and imaged stage bounding boxes are recorded in persistent external spatial records (`ImagedAreaTracker`) for exact rectangle-union overlap queries, while streaming organelle counts from Real-Time Analysis update a readout-intensity-agnostic spatial yield weight (`PhenotypeFeedbackController`). Setting `CELLQUANT_ADAPTIVE_STOP=1` enables online batch-to-batch distributional information-gain stopping (Jensen–Shannon divergence across successive 25-cell batches).
 
 ![Smart Imaging configuration](images/supp_imaging.png)
 

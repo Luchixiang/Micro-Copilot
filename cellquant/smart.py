@@ -22,6 +22,7 @@ from multiprocessing import Process, Queue
 import time
 from shapely.geometry import box
 from cellquant.imaged_area_tracker import ImagedAreaTracker
+from cellquant.phenotype_feedback import PhenotypeFeedbackController
 
 import os
 import socket
@@ -98,6 +99,9 @@ class SmartMicroscope(QObject):
         self.last_ymove = 0
         self.imaged_area_tracker = ImagedAreaTracker()
         self.snapped_area_tracker = ImagedAreaTracker()
+        self.phenotype_feedback = PhenotypeFeedbackController()
+        self._pending_analysis_coords = []
+        self.adaptive_stopping = os.environ.get('CELLQUANT_ADAPTIVE_STOP', '0') == '1'
         self.total_cell_count = 100
         self.image_overlap_ratio_thresh = 0.6
         self.snap_overlap_ratio_thresh = 1.0
@@ -200,6 +204,7 @@ class SmartMicroscope(QObject):
                                      os.path.basename(img_path).replace('.tif', '_seg.png')),
                         colored_mask.astype(np.uint8))
                     if use_analysis:
+                        self._pending_analysis_coords.append((currentx, currenty))
                         self.queue.put(
                             (img, mask, img_path, None, (chan1, chan2, chan3, nuclear_chan),
                              safe_float(thresh, 0.2, 'puncta threshold'),
@@ -207,10 +212,16 @@ class SmartMicroscope(QObject):
 
                              custom_analysis_mode, segmentation_record))
 
-
-
                     self.count += 1
                     self.capture_cell_count += len(center_cells)
+            if use_analysis:
+                self._poll_analysis_feedback()
+                if self.adaptive_stopping and self.phenotype_feedback.distribution_converged:
+                    logger.info(
+                        f"Phenotype distribution converged after {self.capture_cell_count} cells "
+                        f"(info_gain={self.phenotype_feedback.last_info_gain:.5f} bits); stopping adaptively."
+                    )
+                    break
             y_distance, x_distance = self.decide_how_to_move(uncenter_cells)
             self.move_microscope([x_distance, y_distance])
         self.finished_signal.emit('finished')
@@ -609,82 +620,74 @@ class SmartMicroscope(QObject):
             return center_cells, uncenter_cells, mask, colored_mask, image
         return [], [], None, None, None
 
+    def _poll_analysis_feedback(self):
+        """Drain completed Real-Time Analysis results to update spatial priority and convergence state."""
+        res_q = getattr(self.ui, 'result_queue', None)
+        if res_q is None:
+            return
+        while True:
+            try:
+                org_res, coloc_res = res_q.get_nowait()
+            except Exception:
+                break
+            sx, sy = (
+                self._pending_analysis_coords.pop(0)
+                if self._pending_analysis_coords
+                else (self.core.get_x_position(), self.core.get_y_position())
+            )
+            self.phenotype_feedback.ingest_analysis_result(sx, sy, org_res, coloc_res)
+
     def calculate_score(self, cell_number, cell_size, x_distance, y_distance):
-        """
-        Calculate movement score considering:
-        - Cell size (larger cells prioritized)
-        - Overlap with already imaged areas
-        - Distance to move
-        - Movement history to avoid oscillation
-        """
+        """Calculate reward score integrating spatial geometry and online Real-Time Analysis phenotype feedback."""
         currentx = self.core.get_x_position()
         currenty = self.core.get_y_position()
+        targetx = currentx + x_distance
+        targety = currenty + y_distance
         image_areax = self.width * self.pixel_size
         image_areay = self.height * self.pixel_size
-        new_area = box(currentx + x_distance - image_areax // 2, currenty + y_distance - image_areay // 2,
-                       currentx + x_distance + image_areax // 2, currenty + y_distance + image_areay // 2)
+        new_area = box(targetx - image_areax // 2, targety - image_areay // 2,
+                       targetx + image_areax // 2, targety + image_areay // 2)
 
-        # Prevent oscillation: penalize moves that are opposite to recent moves
         if hasattr(self, 'movement_history') and len(self.movement_history) >= 2:
-            # Check if this move reverses the last move
             last_move = self.movement_history[-1]
             if abs(x_distance + last_move[0]) < 50 * self.pixel_size and \
                     abs(y_distance + last_move[1]) < 50 * self.pixel_size:
-                return -20  # Strong penalty for reversing direction
+                return -20
 
-        if cell_number > 0:  # Moving towards a specific cell
+        pheno_weight = (
+            self.phenotype_feedback.spatial_priority_weight(targetx, targety)
+            if hasattr(self, 'phenotype_feedback') and self.phenotype_feedback is not None
+            else 1.0
+        )
+
+        if cell_number > 0:
             overlap_ratio = self.imaged_area_tracker.check_area(new_area)
             if overlap_ratio >= self.image_overlap_ratio_thresh:
-                score = -10  # Already imaged
+                score = -10
             else:
-                # Normalize cell size to a reasonable scale (0-1 range)
-                # Assume max cell size is around 1000*1000 pixels
                 normalized_cell_size = min(cell_size / (1000 * 1000), 1.0)
-
-                # Calculate distance penalty (normalized)
                 distance_penalty = (abs(x_distance) + abs(y_distance)) / (image_areax + image_areay)
-
-                # Score formula prioritizing:
-                # 1. Cell size (weight: 3.0)
-                # 2. Overlap avoidance (weight: 2.0)
-                # 3. Distance minimization (weight: -1.0)
-                score = (3.0 * normalized_cell_size) + \
-                        (2.0 * (1 - overlap_ratio)) - \
-                        (1.0 * distance_penalty)
-        else:  # Exploratory move
+                base_gain = (3.0 * normalized_cell_size) + (2.0 * (1 - overlap_ratio))
+                score = (pheno_weight * base_gain) - (1.0 * distance_penalty)
+        else:
             overlap_ratio = self.snapped_area_tracker.check_area(new_area)
-            score = (1 - overlap_ratio) * 0.5  # Lower score for exploration
+            score = (1 - overlap_ratio) * 0.5 * pheno_weight
 
         return score
 
     def decide_how_to_move(self, uncenter_cells):
-        """
-        Decide next movement based on:
-        1. Prioritizing larger cells
-        2. Avoiding already imaged areas
-        3. Preventing oscillation
-        """
-        # Initialize movement history if not exists
+        """Decide next stage movement balancing detected cell centering and unvisited exploration."""
         if not hasattr(self, 'movement_history'):
             self.movement_history = []
 
-        distances = []
-        scores = []
-        directions = []
-        cell_info = []  # Store cell information for logging
-
-        # Sort uncenter_cells by size (largest first)
+        distances, scores, directions, cell_info = [], [], [], []
         uncenter_cells_sorted = sorted(uncenter_cells, key=lambda x: x[1], reverse=True)
-
-        # Consider moves towards cells (prioritize larger cells)
         for centeroid, cell_size, cell_id in uncenter_cells_sorted:
             x_distance = -(centeroid[1] - self.width // 2) * self.pixel_size
             y_distance = (self.height // 2 - centeroid[0]) * self.pixel_size
-
             distances.append([y_distance, x_distance])
             scores.append(self.calculate_score(1, cell_size, x_distance, y_distance))
             cell_info.append(f"cell_{cell_id}_size_{cell_size}")
-
             if x_distance >= 0 and y_distance >= 0:
                 directions.append('upper right cell')
             elif x_distance >= 0 and y_distance <= 0:
@@ -694,9 +697,7 @@ class SmartMicroscope(QObject):
             else:
                 directions.append('upper left cell')
 
-        # Add exploratory moves (full field movements)
         exploratory_moves = []
-
         if self.last_movement != 'lower':
             exploratory_moves.append(('upper', 0, self.height))
         if self.last_movement != 'upper':
@@ -714,26 +715,12 @@ class SmartMicroscope(QObject):
             directions.append(direction)
             cell_info.append('exploration')
 
-        # Find best move
         max_score = max(scores)
-
-        # If all scores are negative, choose the least negative exploration move
         if max_score <= 0:
-            logger.info(f"All moves have negative scores, choosing best exploration")
-            # Filter to only exploration moves
-            # exploration_indices = [i for i, info in enumerate(cell_info) if info == 'exploration']
-            # if exploration_indices:
-            #     exploration_scores = [scores[i] for i in exploration_indices]
-            #     best_exploration_idx = exploration_indices[exploration_scores.index(max(exploration_scores))]
-            #     score_index = best_exploration_idx
-            # else:
-            #     score_index = scores.index(max_score)
-        # else:
+            logger.info("All moves have negative scores, choosing best exploration")
         score_index = scores.index(max_score)
-
-        # Update movement history (keep last 3 moves)
         selected_distance = distances[score_index]
-        self.movement_history.append((selected_distance[1], selected_distance[0]))  # (x, y)
+        self.movement_history.append((selected_distance[1], selected_distance[0]))
         if len(self.movement_history) > 3:
             self.movement_history.pop(0)
 
@@ -743,7 +730,6 @@ class SmartMicroscope(QObject):
         self.last_movement = directions[score_index]
         self.last_ymove = selected_distance[0]
         self.last_xmove = selected_distance[1]
-
         return selected_distance
 # if __name__ == '__main__':
 #     sm = SmartMicroscope()
